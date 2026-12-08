@@ -951,148 +951,288 @@ NnNodeConfig NnWorkerConfigReader::readNode() {
     return config;
 }
 
-NnRootWeightLoader::NnRootWeightLoader(NnExecutor *executor, NnNetwork *network, NnUint nNodes) {
+
+NnRootWeightLoader::NnRootWeightLoader(
+    NnExecutor *executor,
+    NnNetwork *network,
+    NnUint nNodes
+) {
     this->executor = executor;
     this->network = network;
     this->nNodes = nNodes;
+    this->temp = nullptr;
     this->tempSize = 0;
 }
 
 NnRootWeightLoader::~NnRootWeightLoader() {
-    if (tempSize > 0)
-        delete[] temp;
+    delete[] temp;
+    temp = nullptr;
+    tempSize = 0;
 }
 
 void NnRootWeightLoader::finish() {
     NnUint zeroSize = 0;
-    for (NnUint socketIndex = 0; socketIndex < nNodes - 1; socketIndex++) {
-        network->write(socketIndex, &zeroSize, sizeof(zeroSize));
-        network->readAck(socketIndex);
+
+    if (nNodes > 1u) {
+        for (NnUint socketIndex = 0;
+             socketIndex < nNodes - 1u;
+             socketIndex++) {
+
+            network->write(socketIndex, &zeroSize, sizeof(zeroSize));
+            network->readAck(socketIndex);
+        }
     }
-    if (tempSize > 0) {
-        delete[] temp;
-        tempSize = 0;
-    }
+
+    delete[] temp;
+    temp = nullptr;
+    tempSize = 0;
 }
 
 void NnRootWeightLoader::allocate(NnSize size) {
     if (tempSize < size) {
-        if (tempSize > 0)
-            delete[] temp;
+        delete[] temp;
+
+        temp = size > 0 ? new NnByte[size] : nullptr;
         tempSize = size;
-        temp = new NnByte[size];
     }
 }
 
-void NnRootWeightLoader::writeWeight(NnUint nodeIndex, const char *opName, NnUint opIndex, NnSize offset, NnSize nBytes, NnByte *weight) {
-    NnUint nameSize = std::strlen(opName) + 1;
-    NnUint socketIndex = nodeIndex - 1;
+void NnRootWeightLoader::writeWeight(
+    NnUint nodeIndex,
+    const char *opName,
+    NnUint opIndex,
+    NnSize offset,
+    NnSize nBytes,
+    NnByte *weight
+) {
+    if (nodeIndex == 0 || nodeIndex >= nNodes)
+        throw std::runtime_error("writeWeight: invalid node index");
+
+    if (opName == nullptr)
+        throw std::runtime_error("writeWeight: null operation name");
+
+    if (nBytes > 0 && weight == nullptr)
+        throw std::runtime_error("writeWeight: null weight buffer");
+
+    const size_t nameLength = std::strlen(opName) + 1;
+
+    if (nameLength > MAX_WIRE_STRING)
+        throw std::runtime_error("writeWeight: operation name too long");
+
+    const NnUint nameSize = static_cast<NnUint>(nameLength);
+    const NnUint socketIndex = nodeIndex - 1u;
+
     network->write(socketIndex, &nameSize, sizeof(nameSize));
     network->write(socketIndex, opName, nameSize);
     network->write(socketIndex, &opIndex, sizeof(opIndex));
     network->write(socketIndex, &offset, sizeof(offset));
     network->write(socketIndex, &nBytes, sizeof(nBytes));
-    network->write(socketIndex, weight, nBytes);
+
+    if (nBytes > 0)
+        network->write(socketIndex, weight, nBytes);
 }
 
-NnSize NnRootWeightLoader::loadRoot(const char *opName, NnUint opIndex, NnSize nBytes, NnByte *weight) {
+NnSize NnRootWeightLoader::loadRoot(
+    const char *opName,
+    NnUint opIndex,
+    NnSize nBytes,
+    NnByte *weight
+) {
     executor->loadWeight(opName, opIndex, 0u, nBytes, weight);
     return nBytes;
 }
 
-NnSize NnRootWeightLoader::loadAll(const char *opName, NnUint opIndex, NnSize nBytes, NnByte *weight) {
+NnSize NnRootWeightLoader::loadAll(
+    const char *opName,
+    NnUint opIndex,
+    NnSize nBytes,
+    NnByte *weight
+) {
     executor->loadWeight(opName, opIndex, 0u, nBytes, weight);
 
-    if (nNodes > 1u) {
-        for (NnUint nodeIndex = 1u; nodeIndex < nNodes; nodeIndex++)
-            writeWeight(nodeIndex, opName, opIndex, 0u, nBytes, weight);
+    for (NnUint nodeIndex = 1u; nodeIndex < nNodes; nodeIndex++) {
+        writeWeight(nodeIndex, opName, opIndex, 0u, nBytes, weight);
     }
+
     return nBytes;
 }
 
-NnSize NnRootWeightLoader::loadRowMatmulSlices(const char *opName, const NnUint opIndex, const NnUint expertIndex, NnRowMatmulSlice *slice, NnByte *weight) {
-    const NnUint offset = expertIndex * slice->sliceSize.nBytes;
+NnSize NnRootWeightLoader::loadRowMatmulSlices(
+    const char *opName,
+    const NnUint opIndex,
+    const NnUint expertIndex,
+    NnRowMatmulSlice *slice,
+    NnByte *weight
+) {
+    const NnSize offset =
+        static_cast<NnSize>(expertIndex) * slice->sliceSize.nBytes;
+
     if (nNodes == 1u) {
-        executor->loadWeight(opName, opIndex, offset, slice->sliceSize.nBytes, weight);
+        executor->loadWeight(
+            opName,
+            opIndex,
+            offset,
+            slice->sliceSize.nBytes,
+            weight
+        );
     } else {
         allocate(slice->sliceSize.nBytes);
+
         for (NnUint nodeIndex = 0; nodeIndex < nNodes; nodeIndex++) {
             splitRowMatmulWeight(slice, nodeIndex, weight, temp);
-            if (nodeIndex == 0u)
-                executor->loadWeight(opName, opIndex, offset, slice->sliceSize.nBytes, temp);
-            else
-                writeWeight(nodeIndex, opName, opIndex, offset, slice->sliceSize.nBytes, temp);
+
+            if (nodeIndex == 0u) {
+                executor->loadWeight(
+                    opName,
+                    opIndex,
+                    offset,
+                    slice->sliceSize.nBytes,
+                    temp
+                );
+            } else {
+                writeWeight(
+                    nodeIndex,
+                    opName,
+                    opIndex,
+                    offset,
+                    slice->sliceSize.nBytes,
+                    temp
+                );
+            }
         }
     }
+
     return slice->size.nBytes;
 }
 
-NnSize NnRootWeightLoader::loadColMatmulSlices(const char *opName, const NnUint opIndex, const NnUint expertIndex, NnColMatmulSlice *slice, NnByte *weight) {
-    const NnUint offset = expertIndex * slice->sliceSize.nBytes;
-    if (nNodes == 1) {
-        executor->loadWeight(opName, opIndex, offset, slice->sliceSize.nBytes, weight);
+NnSize NnRootWeightLoader::loadColMatmulSlices(
+    const char *opName,
+    const NnUint opIndex,
+    const NnUint expertIndex,
+    NnColMatmulSlice *slice,
+    NnByte *weight
+) {
+    const NnSize offset =
+        static_cast<NnSize>(expertIndex) * slice->sliceSize.nBytes;
+
+    if (nNodes == 1u) {
+        executor->loadWeight(
+            opName,
+            opIndex,
+            offset,
+            slice->sliceSize.nBytes,
+            weight
+        );
     } else {
         allocate(slice->sliceSize.nBytes);
+
         for (NnUint nodeIndex = 0; nodeIndex < nNodes; nodeIndex++) {
             splitColMatmulWeight(slice, nodeIndex, weight, temp);
-            if (nodeIndex == 0)
-                executor->loadWeight(opName, opIndex, offset, slice->sliceSize.nBytes, temp);
-            else
-                writeWeight(nodeIndex, opName, opIndex, offset, slice->sliceSize.nBytes, temp);
+
+            if (nodeIndex == 0u) {
+                executor->loadWeight(
+                    opName,
+                    opIndex,
+                    offset,
+                    slice->sliceSize.nBytes,
+                    temp
+                );
+            } else {
+                writeWeight(
+                    nodeIndex,
+                    opName,
+                    opIndex,
+                    offset,
+                    slice->sliceSize.nBytes,
+                    temp
+                );
+            }
         }
     }
+
     return slice->size.nBytes;
 }
 
-NnWorkerWeightReader::NnWorkerWeightReader(NnExecutor *executor, NnNetwork *network) {
+NnWorkerWeightReader::NnWorkerWeightReader(
+    NnExecutor *executor,
+    NnNetwork *network
+) {
     this->executor = executor;
     this->network = network;
+    this->temp = nullptr;
     this->tempSize = 0;
 }
 
 NnWorkerWeightReader::~NnWorkerWeightReader() {
-    if (tempSize > 0)
-        delete[] temp;
+    delete[] temp;
+    temp = nullptr;
+    tempSize = 0;
 }
 
-void NnWorkerWeightReader::allocate(NnUint size) {
+void NnWorkerWeightReader::allocate(NnSize size) {
     if (tempSize < size) {
-        if (tempSize > 0)
-            delete[] temp;
+        delete[] temp;
+
+        temp = size > 0 ? new NnByte[size] : nullptr;
         tempSize = size;
-        temp = new NnByte[size];
     }
 }
 
 void NnWorkerWeightReader::read() {
-    NnUint nameSize;
-    NnUint opIndex;
-    NnSize offset;
-    NnSize nBytes;
+    NnUint nameSize = 0;
+    NnUint opIndex = 0;
+    NnSize offset = 0;
+    NnSize nBytes = 0;
+
     while (true) {
-        network->read(0, &nameSize, sizeof(nameSize));
+        network->read(ROOT_SOCKET_INDEX, &nameSize, sizeof(nameSize));
+
+        // Zero-length name indicates end of weight transfer.
         if (nameSize == 0) {
             network->writeAck(ROOT_SOCKET_INDEX);
-            if (tempSize > 0) {
-                delete[] temp;
-                tempSize = 0;
-            }
+
+            delete[] temp;
+            temp = nullptr;
+            tempSize = 0;
+
             break;
         }
+
         if (nameSize > MAX_WIRE_STRING)
-            throw std::runtime_error("read: op name too long");
+            throw std::runtime_error("read: operation name too long");
+
         std::unique_ptr<char[]> opNamePtr(new char[nameSize]);
         char *opName = opNamePtr.get();
+
         network->read(ROOT_SOCKET_INDEX, opName, nameSize);
+
         if (opName[nameSize - 1] != '\0')
-            throw std::runtime_error("read: unterminated op name");
+            throw std::runtime_error("read: unterminated operation name");
+
         network->read(ROOT_SOCKET_INDEX, &opIndex, sizeof(opIndex));
         network->read(ROOT_SOCKET_INDEX, &offset, sizeof(offset));
         network->read(ROOT_SOCKET_INDEX, &nBytes, sizeof(nBytes));
+
         allocate(nBytes);
-        network->read(0, temp, nBytes);
-        executor->loadWeight(opName, opIndex, offset, nBytes, temp);
-        printf("💿 Loaded %22s %3d, %12zu kB\n", opName, opIndex, nBytes / 1024);
+
+        if (nBytes > 0)
+            network->read(ROOT_SOCKET_INDEX, temp, nBytes);
+
+        executor->loadWeight(
+            opName,
+            opIndex,
+            offset,
+            nBytes,
+            temp
+        );
+
+        printf(
+            "Loaded %22s %3u, %12zu kB\n",
+            opName,
+            static_cast<unsigned>(opIndex),
+            static_cast<size_t>(nBytes / 1024)
+        );
     }
-    printf("💿 Weights loaded\n");
+
+    printf("Weights loaded\n");
 }
