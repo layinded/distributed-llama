@@ -1,3 +1,5 @@
+.DEFAULT_GOAL := dllama
+
 CXX = g++
 CXXFLAGS = -std=c++11 -Werror -Wformat -Werror=format-security 
 
@@ -40,7 +42,7 @@ endif
 .PHONY: clean dllama
 
 clean:
-	$(DELETE_CMD) *.o dllama dllama-* socket-benchmark mmap-buffer-* *-test *.exe
+	rm -f *.o dllama dllama-* socket-benchmark mmap-buffer-* *-test *.exe
 
 # nn
 nn-quants.o: src/nn/nn-quants.cpp
